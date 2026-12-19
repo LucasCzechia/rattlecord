@@ -1,0 +1,1 @@
+try-import %workspace%/../src/rattle/user.bazelrc

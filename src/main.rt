@@ -1,0 +1,5 @@
+#![dialect(Rust)]
+
+fn main() {
+    println!("rattlecord: hello from a Rattle binary");
+}
