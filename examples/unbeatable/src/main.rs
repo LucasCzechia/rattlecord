@@ -1,5 +1,5 @@
-//! Unbeatable: `/play` opens a tic-tac-toe board of buttons, the person plays ✖️, and the bot
-//! answers as ⭕ with a move that never loses.
+//! Unbeatable: `/play` opens a tic-tac-toe board of buttons, the person plays ✕, and the bot
+//! answers as ◯ with a move that never loses.
 //!
 //! The game lives in the buttons: each `custom_id` is `t:<player>:<board>:<cell>`, so the bot
 //! keeps nothing between clicks and a restart loses no game. Every click is checked again from
@@ -7,7 +7,7 @@
 
 use discord::gateway::{run, Handler};
 use discord::message::{
-    emoji_button, interaction_reply, message, row, BUTTON_DANGER, BUTTON_PRIMARY, BUTTON_SECONDARY, REPLY_MESSAGE,
+    emoji_button, interaction_reply, message, row, Emoji, BUTTON_DANGER, BUTTON_PRIMARY, BUTTON_SECONDARY, REPLY_MESSAGE,
     UPDATE_MESSAGE,
 };
 use discord::rest::Rest;
@@ -21,6 +21,15 @@ const MESSAGE_COMPONENT: u64 = 3;
 struct Game {
     rest: Rest,
     application: Option<String>,
+    marks: Option<Marks>,
+}
+
+// The ids of the app's own ✕, ◯ and dot emojis, found by name at READY. With none found the board
+// falls back to unicode marks, which look different but play the same.
+struct Marks {
+    x: String,
+    o: String,
+    empty: String,
 }
 
 impl Handler for Game {
@@ -30,6 +39,10 @@ impl Handler for Game {
                 self.application = data.get("application").and_then(|it| it.get("id")).and_then(Json::as_str).map(String::from);
                 let user = data.get("user").and_then(|it| it.get("username")).and_then(Json::as_str).unwrap_or("?");
                 println!("unbeatable: ready as {}", user);
+                self.marks = self.find_marks();
+                if self.marks.is_none() {
+                    eprintln!("unbeatable: no ttt_x, ttt_o and ttt_empty app emojis; using unicode marks");
+                }
                 Ok(())
             }
             "GUILD_CREATE" => self.register(data),
@@ -43,6 +56,35 @@ impl Handler for Game {
 }
 
 impl Game {
+    fn find_marks(&self) -> Option<Marks> {
+        let application = self.application.as_ref()?;
+        let reply = self.rest.send("GET", &format!("/applications/{}/emojis", application), None).ok()?;
+        if reply.status != 200 {
+            return None;
+        }
+        let listed = json::parse(&reply.body).ok()?;
+        let items = match listed.get("items") {
+            Some(Json::Array(items)) => items,
+            _ => return None,
+        };
+        let mut x = None;
+        let mut o = None;
+        let mut empty = None;
+        let mut i = 0;
+        while i < items.len() {
+            let name = items[i].get("name").and_then(Json::as_str);
+            let id = items[i].get("id").and_then(Json::as_str).map(String::from);
+            match name {
+                Some("ttt_x") => x = id,
+                Some("ttt_o") => o = id,
+                Some("ttt_empty") => empty = id,
+                _ => {}
+            }
+            i += 1;
+        }
+        Some(Marks { x: x?, o: o?, empty: empty? })
+    }
+
     fn register(&mut self, guild: &Json) -> Result<(), String> {
         let application = match &self.application {
             Some(id) => id.clone(),
@@ -79,7 +121,7 @@ impl Game {
 
         let answer = if kind == Some(APPLICATION_COMMAND) {
             match inner.and_then(|it| it.get("name")).and_then(Json::as_str) {
-                Some("play") => interaction_reply(REPLY_MESSAGE, board_message(&EMPTY, &user)),
+                Some("play") => interaction_reply(REPLY_MESSAGE, board_message(&EMPTY, &user, &self.marks)),
                 _ => return Ok(()),
             }
         } else if kind == Some(MESSAGE_COMPONENT) {
@@ -114,7 +156,7 @@ impl Game {
         if let Some(answer) = reply(&next) {
             next[answer] = Cell::O;
         }
-        interaction_reply(UPDATE_MESSAGE, board_message(&next, &player))
+        interaction_reply(UPDATE_MESSAGE, board_message(&next, &player, &self.marks))
     }
 }
 
@@ -144,12 +186,12 @@ fn read_button(custom_id: &str) -> Option<(String, Board, usize)> {
     Some((player.to_string(), board, cell))
 }
 
-fn board_message(board: &Board, player: &str) -> Json {
+fn board_message(board: &Board, player: &str, marks: &Option<Marks>) -> Json {
     let state = outcome(board);
     let over = state != Outcome::Playing;
     let content = match state {
-        Outcome::Playing => format!("**Unbeatable** · <@{}> plays ✖️ · your move", player),
-        Outcome::OWins => format!("**Unbeatable** · ⭕ wins. <@{}>, it never loses.", player),
+        Outcome::Playing => format!("**Unbeatable** · <@{}> plays ✕ · your move", player),
+        Outcome::OWins => format!("**Unbeatable** · ◯ wins. <@{}>, it never loses.", player),
         Outcome::Draw => format!("**Unbeatable** · Draw, <@{}>. That's the best anyone gets.", player),
         Outcome::XWins => "**Unbeatable** · You won?! That should be impossible. Please open an issue.".to_string(),
     };
@@ -162,12 +204,20 @@ fn board_message(board: &Board, player: &str) -> Json {
         while c < 3 {
             let cell = r * 3 + c;
             let custom_id = format!("t:{}:{}:{}", player, code, cell);
-            let (emoji, style) = match board[cell] {
-                Cell::Empty => ("▫️", BUTTON_SECONDARY),
-                Cell::X => ("✖️", BUTTON_PRIMARY),
-                Cell::O => ("⭕", BUTTON_DANGER),
+            let style = match board[cell] {
+                Cell::Empty => BUTTON_SECONDARY,
+                Cell::X => BUTTON_PRIMARY,
+                Cell::O => BUTTON_DANGER,
             };
-            buttons.push(emoji_button(&custom_id, emoji, style, over || board[cell] != Cell::Empty));
+            let emoji = match (marks, board[cell]) {
+                (Some(own), Cell::Empty) => Emoji::Custom { id: &own.empty, name: "ttt_empty" },
+                (Some(own), Cell::X) => Emoji::Custom { id: &own.x, name: "ttt_x" },
+                (Some(own), Cell::O) => Emoji::Custom { id: &own.o, name: "ttt_o" },
+                (None, Cell::Empty) => Emoji::Unicode("▫️"),
+                (None, Cell::X) => Emoji::Unicode("✖️"),
+                (None, Cell::O) => Emoji::Unicode("⭕"),
+            };
+            buttons.push(emoji_button(&custom_id, &emoji, style, over || board[cell] != Cell::Empty));
             c += 1;
         }
         rows.push(row(buttons));
@@ -194,7 +244,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let mut game = Game { rest: Rest::new(token.clone()), application: None };
+    let mut game = Game { rest: Rest::new(token.clone()), application: None, marks: None };
     if let Err(problem) = run(&token, GUILDS_INTENT, seconds, &mut game) {
         eprintln!("unbeatable: {}", problem);
         std::process::exit(1);

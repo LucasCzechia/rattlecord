@@ -50,13 +50,22 @@ pub fn button(custom_id: &str, label: &str, style: u64, disabled: bool) -> Json 
     ])
 }
 
+pub enum Emoji<'a> {
+    Unicode(&'a str),
+    Custom { id: &'a str, name: &'a str },
+}
+
 /// A button showing only an emoji. Discord draws these at one width whatever the emoji, where a
 /// text label sizes its button to the text, so a grid of them stays aligned.
-pub fn emoji_button(custom_id: &str, emoji: &str, style: u64, disabled: bool) -> Json {
+pub fn emoji_button(custom_id: &str, emoji: &Emoji, style: u64, disabled: bool) -> Json {
+    let face = match emoji {
+        Emoji::Unicode(glyph) => Json::Object(vec![field("name", text(glyph))]),
+        Emoji::Custom { id, name } => Json::Object(vec![field("id", text(id)), field("name", text(name))]),
+    };
     Json::Object(vec![
         field("type", number(2)),
         field("style", number(style)),
-        field("emoji", Json::Object(vec![field("name", text(emoji))])),
+        field("emoji", face),
         field("custom_id", text(custom_id)),
         field("disabled", Json::Bool(disabled)),
     ])
@@ -91,9 +100,11 @@ mod tests {
 
     #[test]
     fn writes_an_emoji_button_with_no_label() {
-        let sent = emoji_button("a", "⭕", BUTTON_DANGER, true);
+        let sent = emoji_button("a", &Emoji::Unicode("⭕"), BUTTON_DANGER, true);
         assert_eq!(sent.to_text(), r#"{"type":2,"style":4,"emoji":{"name":"⭕"},"custom_id":"a","disabled":true}"#);
         assert_eq!(sent.get("label"), None);
+        let custom = emoji_button("b", &Emoji::Custom { id: "123", name: "ttt_x" }, BUTTON_PRIMARY, false);
+        assert_eq!(custom.get("emoji").map(Json::to_text), Some(r#"{"id":"123","name":"ttt_x"}"#.to_string()));
     }
 
     #[test]
