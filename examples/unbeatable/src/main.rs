@@ -1,5 +1,5 @@
-//! Unbeatable: `/play` opens a tic-tac-toe board of buttons, the person plays ✕, and the bot
-//! answers as ◯ with a move that never loses.
+//! Unbeatable: `/play` opens a tic-tac-toe board of buttons, the person plays ✖️, and the bot
+//! answers as ⭕ with a move that never loses.
 //!
 //! The game lives in the buttons: each `custom_id` is `t:<player>:<board>:<cell>`, so the bot
 //! keeps nothing between clicks and a restart loses no game. Every click is checked again from
@@ -7,7 +7,7 @@
 
 use discord::gateway::{run, Handler};
 use discord::message::{
-    button, interaction_reply, message, row, BUTTON_DANGER, BUTTON_PRIMARY, BUTTON_SECONDARY, REPLY_MESSAGE,
+    emoji_button, interaction_reply, message, row, BUTTON_DANGER, BUTTON_PRIMARY, BUTTON_SECONDARY, REPLY_MESSAGE,
     UPDATE_MESSAGE,
 };
 use discord::rest::Rest;
@@ -148,8 +148,8 @@ fn board_message(board: &Board, player: &str) -> Json {
     let state = outcome(board);
     let over = state != Outcome::Playing;
     let content = match state {
-        Outcome::Playing => format!("**Unbeatable** · <@{}> plays ✕ · your move", player),
-        Outcome::OWins => format!("**Unbeatable** · ◯ wins. <@{}>, it never loses.", player),
+        Outcome::Playing => format!("**Unbeatable** · <@{}> plays ✖️ · your move", player),
+        Outcome::OWins => format!("**Unbeatable** · ⭕ wins. <@{}>, it never loses.", player),
         Outcome::Draw => format!("**Unbeatable** · Draw, <@{}>. That's the best anyone gets.", player),
         Outcome::XWins => "**Unbeatable** · You won?! That should be impossible. Please open an issue.".to_string(),
     };
@@ -162,12 +162,12 @@ fn board_message(board: &Board, player: &str) -> Json {
         while c < 3 {
             let cell = r * 3 + c;
             let custom_id = format!("t:{}:{}:{}", player, code, cell);
-            let (label, style) = match board[cell] {
-                Cell::Empty => ("·", BUTTON_SECONDARY),
-                Cell::X => ("✕", BUTTON_PRIMARY),
-                Cell::O => ("◯", BUTTON_DANGER),
+            let (emoji, style) = match board[cell] {
+                Cell::Empty => ("▫️", BUTTON_SECONDARY),
+                Cell::X => ("✖️", BUTTON_PRIMARY),
+                Cell::O => ("⭕", BUTTON_DANGER),
             };
-            buttons.push(button(&custom_id, label, style, over || board[cell] != Cell::Empty));
+            buttons.push(emoji_button(&custom_id, emoji, style, over || board[cell] != Cell::Empty));
             c += 1;
         }
         rows.push(row(buttons));

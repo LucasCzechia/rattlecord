@@ -50,6 +50,18 @@ pub fn button(custom_id: &str, label: &str, style: u64, disabled: bool) -> Json 
     ])
 }
 
+/// A button showing only an emoji. Discord draws these at one width whatever the emoji, where a
+/// text label sizes its button to the text, so a grid of them stays aligned.
+pub fn emoji_button(custom_id: &str, emoji: &str, style: u64, disabled: bool) -> Json {
+    Json::Object(vec![
+        field("type", number(2)),
+        field("style", number(style)),
+        field("emoji", Json::Object(vec![field("name", text(emoji))])),
+        field("custom_id", text(custom_id)),
+        field("disabled", Json::Bool(disabled)),
+    ])
+}
+
 pub fn row(buttons: Vec<Json>) -> Json {
     Json::Object(vec![field("type", number(1)), field("components", Json::Array(buttons))])
 }
@@ -75,6 +87,13 @@ mod tests {
         let sent = message("just you", vec![], true);
         assert_eq!(sent.get("flags").and_then(Json::as_u64), Some(64));
         assert!(sent.get("allowed_mentions").is_some());
+    }
+
+    #[test]
+    fn writes_an_emoji_button_with_no_label() {
+        let sent = emoji_button("a", "⭕", BUTTON_DANGER, true);
+        assert_eq!(sent.to_text(), r#"{"type":2,"style":4,"emoji":{"name":"⭕"},"custom_id":"a","disabled":true}"#);
+        assert_eq!(sent.get("label"), None);
     }
 
     #[test]
