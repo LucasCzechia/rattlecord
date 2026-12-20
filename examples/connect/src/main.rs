@@ -1,7 +1,7 @@
 //! The smallest bot: it connects, then prints the name and size of every dispatch Discord sends,
 //! for as many seconds as its one argument says (60 by default).
 
-use discord::gateway::{run, Handler};
+use discord::gateway::{run, Ended, Handler};
 use json::Json;
 
 const GUILDS_INTENT: u64 = 1;
@@ -32,8 +32,11 @@ fn main() {
             std::process::exit(1);
         }
     };
-    if let Err(message) = run(&token, GUILDS_INTENT, Some(seconds), &mut Printer) {
-        eprintln!("connect: {}", message);
-        std::process::exit(1);
+    match run(&token, GUILDS_INTENT, Some(seconds), &mut Printer) {
+        Ended::Deadline => {}
+        ended => {
+            eprintln!("connect: the session ended: {:?}", ended);
+            std::process::exit(1);
+        }
     }
 }

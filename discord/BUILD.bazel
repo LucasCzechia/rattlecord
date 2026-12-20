@@ -3,6 +3,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 rattle_library(
     name = "discord",
     deps = [
+        "//http",
         "//json",
         "//websocket",
         "@rattle//library/std",

@@ -5,10 +5,9 @@
 //! keeps nothing between clicks and a restart loses no game. Every click is checked again from
 //! that id alone: whose game it is, whose turn, which cell, and whether the game is over.
 
-use discord::gateway::{run, Handler};
+use discord::gateway::{run, Ended, Handler};
 use discord::message::{
-    emoji_button, interaction_reply, message, row, Emoji, BUTTON_DANGER, BUTTON_PRIMARY, BUTTON_SECONDARY, REPLY_MESSAGE,
-    UPDATE_MESSAGE,
+    emoji_button, message, reply_with, row, Emoji, Reply, ReplyKind, BUTTON_DANGER, BUTTON_PRIMARY, BUTTON_SECONDARY,
 };
 use discord::rest::Rest;
 use json::Json;
@@ -58,7 +57,7 @@ impl Handler for Game {
 impl Game {
     fn find_marks(&self) -> Option<Marks> {
         let application = self.application.as_ref()?;
-        let reply = self.rest.send("GET", &format!("/applications/{}/emojis", application), None).ok()?;
+        let reply = self.rest.app_emojis(application).ok()?;
         if reply.status != 200 {
             return None;
         }
@@ -99,8 +98,10 @@ impl Game {
             ("description".to_string(), Json::String("Play tic-tac-toe against a bot that never loses".to_string())),
             ("type".to_string(), Json::Number("1".to_string())),
         ]);
-        let path = format!("/applications/{}/guilds/{}/commands", application, guild_id);
-        let reply = self.rest.send("PUT", &path, Some(&Json::Array(vec![command])))?;
+        let reply = match self.rest.put_guild_commands(&application, guild_id, &Json::Array(vec![command])) {
+            Ok(reply) => reply,
+            Err(error) => return Err(format!("registering /play failed: {:?}", error)),
+        };
         if reply.status != 200 {
             return Err(format!("registering /play answered {}: {}", reply.status, reply.body));
         }
@@ -121,7 +122,7 @@ impl Game {
 
         let answer = if kind == Some(APPLICATION_COMMAND) {
             match inner.and_then(|it| it.get("name")).and_then(Json::as_str) {
-                Some("play") => interaction_reply(REPLY_MESSAGE, board_message(&EMPTY, &user, &self.marks)),
+                Some("play") => reply_with(ReplyKind::NewMessage, board_message(&EMPTY, &user, &self.marks)),
                 _ => return Ok(()),
             }
         } else if kind == Some(MESSAGE_COMPONENT) {
@@ -131,15 +132,17 @@ impl Game {
             return Ok(());
         };
 
-        let path = format!("/interactions/{}/{}/callback", id, token);
-        let reply = self.rest.send("POST", &path, Some(&answer))?;
+        let reply = match self.rest.reply(&id, &token, &answer) {
+            Ok(reply) => reply,
+            Err(error) => return Err(format!("the interaction reply failed: {:?}", error)),
+        };
         if reply.status != 204 && reply.status != 200 {
             return Err(format!("the interaction reply answered {}: {}", reply.status, reply.body));
         }
         Ok(())
     }
 
-    fn click(&self, custom_id: &str, clicker: &str) -> Json {
+    fn click(&self, custom_id: &str, clicker: &str) -> Reply {
         let (player, board, cell) = match read_button(custom_id) {
             Some(parts) => parts,
             None => return only_you("That button isn't from a game I know."),
@@ -156,7 +159,7 @@ impl Game {
         if let Some(answer) = reply(&next) {
             next[answer] = Cell::O;
         }
-        interaction_reply(UPDATE_MESSAGE, board_message(&next, &player, &self.marks))
+        reply_with(ReplyKind::UpdateMessage, board_message(&next, &player, &self.marks))
     }
 }
 
@@ -167,8 +170,8 @@ fn field(value: &Json, name: &str) -> Result<String, String> {
     }
 }
 
-fn only_you(content: &str) -> Json {
-    interaction_reply(REPLY_MESSAGE, message(content, vec![], true))
+fn only_you(content: &str) -> Reply {
+    reply_with(ReplyKind::NewMessage, message(content, vec![], true))
 }
 
 // `t:<player>:<board>:<cell>`; anything else, or a player id that is not a snowflake, is None.
@@ -186,7 +189,7 @@ fn read_button(custom_id: &str) -> Option<(String, Board, usize)> {
     Some((player.to_string(), board, cell))
 }
 
-fn board_message(board: &Board, player: &str, marks: &Option<Marks>) -> Json {
+fn board_message(board: &Board, player: &str, marks: &Option<Marks>) -> discord::message::MessageData {
     let state = outcome(board);
     let over = state != Outcome::Playing;
     let content = match state {
@@ -245,8 +248,11 @@ fn main() {
         }
     };
     let mut game = Game { rest: Rest::new(token.clone()), application: None, marks: None };
-    if let Err(problem) = run(&token, GUILDS_INTENT, seconds, &mut game) {
-        eprintln!("unbeatable: {}", problem);
-        std::process::exit(1);
+    match run(&token, GUILDS_INTENT, seconds, &mut game) {
+        Ended::Deadline => {}
+        ended => {
+            eprintln!("unbeatable: the session ended: {:?}", ended);
+            std::process::exit(1);
+        }
     }
 }

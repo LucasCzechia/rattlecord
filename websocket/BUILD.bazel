@@ -2,7 +2,10 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "websocket",
-    deps = ["@rattle//library/std"],
+    deps = [
+        "//http",
+        "@rattle//library/std",
+    ],
     proved = False,
     visibility = ["//visibility:public"],
 )

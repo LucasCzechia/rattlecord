@@ -2,11 +2,10 @@
 //! Discord through Unix sockets a TLS bridge listens on, and the token comes in as a systemd
 //! credential.
 //!
-//! `message` is the only way this crate builds a message, and it always says that nobody may be
-//! pinged; that is the first guarantee a contract will hold.
+//! A message can only be sent as a `MessageData`, which only `message::message` builds, and that
+//! always says nobody may be pinged: the types hold that today, and a contract will hold it next.
 
 pub mod gateway;
-pub mod http;
 pub mod message;
 pub mod random;
 pub mod rest;

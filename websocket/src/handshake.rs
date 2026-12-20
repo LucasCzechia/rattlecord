@@ -4,6 +4,8 @@
 //! The reply is refused unless its Sec-WebSocket-Accept is the SHA-1 of our own key, so a cached
 //! or misrouted HTTP response is never read as a WebSocket.
 
+use http::{read_head, HttpError};
+
 use crate::base64;
 use crate::sha1::sha1;
 
@@ -48,85 +50,30 @@ pub fn request(host: &str, path: &str, key: &str) -> String {
 
 /// On success, the length of the reply's head: any bytes past it are already frames.
 pub fn read_response(bytes: &[u8], key: &str) -> Result<usize, HandshakeError> {
-    let end = match find_head_end(bytes) {
-        Some(end) => end,
-        None => {
-            if bytes.len() > MAX_RESPONSE_HEAD {
-                return Err(HandshakeError::TooLong);
-            }
-            return Err(HandshakeError::Incomplete);
-        }
+    let (head, start) = match read_head(bytes, MAX_RESPONSE_HEAD) {
+        Ok(found) => found,
+        Err(HttpError::Incomplete) => return Err(HandshakeError::Incomplete),
+        Err(HttpError::TooLong) => return Err(HandshakeError::TooLong),
+        Err(HttpError::Malformed) => return Err(HandshakeError::NotHttp),
     };
-    let head = match std::str::from_utf8(&bytes[..end]) {
-        Ok(head) => head,
-        Err(_) => return Err(HandshakeError::NotHttp),
-    };
-
-    let mut lines = head.split("\r\n");
-    let status_line = match lines.next() {
-        Some(line) => line,
-        None => return Err(HandshakeError::NotHttp),
-    };
-    let status = status_of(status_line)?;
-    if status != 101 {
-        return Err(HandshakeError::Status(status));
+    if head.status != 101 {
+        return Err(HandshakeError::Status(head.status));
     }
-
-    let mut upgrade = false;
-    let mut connection = false;
-    let mut accept_ok = false;
-    let expected = accept_for(key);
-    for line in lines {
-        let colon = match line.find(':') {
-            Some(colon) => colon,
-            None => continue,
-        };
-        let name = line[..colon].trim();
-        let value = line[colon + 1..].trim();
-        if name.eq_ignore_ascii_case("upgrade") {
-            upgrade = value.eq_ignore_ascii_case("websocket");
-        } else if name.eq_ignore_ascii_case("connection") {
-            connection = has_token(value, "upgrade");
-        } else if name.eq_ignore_ascii_case("sec-websocket-accept") {
-            accept_ok = value == expected;
-        }
-    }
+    let upgrade = match head.header("upgrade") {
+        Some(value) => value.eq_ignore_ascii_case("websocket"),
+        None => false,
+    };
+    let connection = match head.header("connection") {
+        Some(value) => has_token(value, "upgrade"),
+        None => false,
+    };
     if !upgrade || !connection {
         return Err(HandshakeError::MissingUpgrade);
     }
-    if !accept_ok {
+    if head.header("sec-websocket-accept") != Some(accept_for(key).as_str()) {
         return Err(HandshakeError::WrongAccept);
     }
-    Ok(end + 4)
-}
-
-fn find_head_end(bytes: &[u8]) -> Option<usize> {
-    let mut i = 0;
-    while i + 4 <= bytes.len() {
-        if bytes[i] == b'\r' && bytes[i + 1] == b'\n' && bytes[i + 2] == b'\r' && bytes[i + 3] == b'\n' {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn status_of(line: &str) -> Result<u16, HandshakeError> {
-    let bytes = line.as_bytes();
-    if bytes.len() < 12 || !line.starts_with("HTTP/1.1 ") {
-        return Err(HandshakeError::NotHttp);
-    }
-    let mut status: u16 = 0;
-    let mut i = 9;
-    while i < 12 {
-        let digit = bytes[i];
-        if digit < b'0' || digit > b'9' {
-            return Err(HandshakeError::NotHttp);
-        }
-        status = status * 10 + (digit - b'0') as u16;
-        i += 1;
-    }
-    Ok(status)
+    Ok(start)
 }
 
 fn has_token(value: &str, token: &str) -> bool {
