@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "unbeatable",
+    deps = [
+        "//discord",
+        "//json",
+        "//tictactoe",
+        "@rattle//library/std",
+    ],
+    proved = False,
+)

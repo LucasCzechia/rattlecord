@@ -3,8 +3,8 @@ load("@rattle//bazel:rules.bzl", "rattle_binary")
 rattle_binary(
     name = "connect",
     deps = [
+        "//discord",
         "//json",
-        "//websocket",
         "@rattle//library/std",
     ],
     proved = False,

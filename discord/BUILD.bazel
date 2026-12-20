@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "discord",
+    deps = [
+        "//json",
+        "//websocket",
+        "@rattle//library/std",
+    ],
+    proved = False,
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "discord_test",
+    size = "small",
+    crate = ":discord",
+    proved = False,
+)

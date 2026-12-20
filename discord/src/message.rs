@@ -1,0 +1,88 @@
+//! Messages, buttons and interaction replies, as the JSON Discord takes.
+//!
+//! `message` is the only builder of a message's data, and it always sets `allowed_mentions` to
+//! parse nothing: whatever the content says, Discord pings nobody for it, not @everyone, not a
+//! role, not the person whose game it is.
+
+use json::Json;
+
+pub const BUTTON_PRIMARY: u64 = 1;
+pub const BUTTON_SECONDARY: u64 = 2;
+pub const BUTTON_DANGER: u64 = 4;
+
+pub const REPLY_MESSAGE: u64 = 4;
+pub const UPDATE_MESSAGE: u64 = 7;
+
+const EPHEMERAL: u64 = 1 << 6;
+
+fn text(value: &str) -> Json {
+    Json::String(value.to_string())
+}
+
+fn number(value: u64) -> Json {
+    Json::Number(value.to_string())
+}
+
+fn field(name: &str, value: Json) -> (String, Json) {
+    (name.to_string(), value)
+}
+
+pub fn message(content: &str, rows: Vec<Json>, ephemeral: bool) -> Json {
+    let nobody = Json::Object(vec![field("parse", Json::Array(vec![]))]);
+    let mut fields = vec![
+        field("content", text(content)),
+        field("components", Json::Array(rows)),
+        field("allowed_mentions", nobody),
+    ];
+    if ephemeral {
+        fields.push(field("flags", number(EPHEMERAL)));
+    }
+    Json::Object(fields)
+}
+
+pub fn button(custom_id: &str, label: &str, style: u64, disabled: bool) -> Json {
+    Json::Object(vec![
+        field("type", number(2)),
+        field("style", number(style)),
+        field("label", text(label)),
+        field("custom_id", text(custom_id)),
+        field("disabled", Json::Bool(disabled)),
+    ])
+}
+
+pub fn row(buttons: Vec<Json>) -> Json {
+    Json::Object(vec![field("type", number(1)), field("components", Json::Array(buttons))])
+}
+
+pub fn interaction_reply(kind: u64, data: Json) -> Json {
+    Json::Object(vec![field("type", number(kind)), field("data", data)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pings_nobody_whatever_the_content_says() {
+        let sent = message("@everyone <@123> <@&456>", vec![], false);
+        let parse = sent.get("allowed_mentions").and_then(|it| it.get("parse"));
+        assert_eq!(parse, Some(&Json::Array(vec![])));
+        assert_eq!(sent.get("flags"), None);
+    }
+
+    #[test]
+    fn marks_a_reply_only_its_reader_sees() {
+        let sent = message("just you", vec![], true);
+        assert_eq!(sent.get("flags").and_then(Json::as_u64), Some(64));
+        assert!(sent.get("allowed_mentions").is_some());
+    }
+
+    #[test]
+    fn writes_a_button_row_discord_reads() {
+        let sent = interaction_reply(REPLY_MESSAGE, message("hi", vec![row(vec![button("a", "A", BUTTON_PRIMARY, false)])], false));
+        assert_eq!(
+            sent.to_text(),
+            r#"{"type":4,"data":{"content":"hi","components":[{"type":1,"components":[{"type":2,"style":1,"label":"A","custom_id":"a","disabled":false}]}],"allowed_mentions":{"parse":[]}}}"#
+        );
+    }
+}
