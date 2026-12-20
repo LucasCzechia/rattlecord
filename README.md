@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/banner.png" alt="rattlecord: a Discord bot library in Rattle, from the WebSocket up" width="100%"></p>
 
-**rattlecord** is a Discord bot library written in [Rattle](https://github.com/anthropics/rattle), Anthropic's research language for verified code. Every layer a bot needs is here, in Rattle: the WebSocket, JSON, HTTP, the gateway and REST. Its example bot, **Unbeatable**, plays tic-tac-toe in Discord and cannot lose.
+A Discord bot library written in [Rattle](https://github.com/anthropics/rattle), Anthropic's new language for code you can prove correct. It comes with **Unbeatable**, a tic-tac-toe bot you can't beat.
 
 <table>
 <tr>
@@ -10,73 +10,78 @@
 </table>
 
 > [!WARNING]
-> This is an experiment on a research preview. Rattle is unaudited, has known holes, is not maintained and is not meant for production, and nor is this. Read it, fork it, learn from it; don't run anything you care about on it.
+> An experiment, not for production. Rattle itself is an unaudited research preview.
 
-## Why it's interesting
+## What's inside
 
-- **Nothing borrowed.** There is no Discord SDK and no outside library: everything above Rattle's standard library is in this repo, 2,400 lines of code and 66 tests.
-- **Most of it does no IO.** The WebSocket, JSON and HTTP code, and every decision the gateway makes, take bytes and return bytes. They are tested against the RFCs' own examples, and they are the part a proof can reach.
-- **The bot has no network.** Rattle has no TLS, so TLS runs beside the bot in `socat`, and the bot only ever talks to two Unix sockets.
-- **Its promises have been broken on purpose.** Each one below has a test, and each test was watched fail when its promise was broken.
+Everything a Discord bot needs, written from scratch in Rattle. No Discord SDK, no third-party libraries.
 
-## What it promises
+- **`websocket/`** connects to Discord's gateway
+- **`json/`** reads and writes every payload
+- **`http/`** talks to Discord's REST API
+- **`discord/`** ties it together: logging in, heartbeats, reconnecting, buttons and replies
+- **`tictactoe/`** is the game, and the search that never loses
+- **`examples/`** has Unbeatable, and a tiny bot that prints every event
 
-None of these is a proof yet: every crate builds with `proved = False`, and turning them into theorems is the next step. Today each is held by the type system or a test.
+## What it guarantees
 
-| Promise | How it holds | Broken on purpose, caught by |
-|---|---|---|
-| A message never pings anyone, not @everyone, not a role, not the player | Only `message()` builds a `MessageData`, and it always sets `allowed_mentions` to parse nothing; an interaction reply can only be built from one | `pings_nobody_whatever_the_content_says`, and a hand-built `MessageData` does not compile |
-| ◯ never loses | A full negamax search | `o_never_loses_any_game` plays every game ✕ can choose; a bot taking the first free cell loses at `XOXOXOX__` |
-| No payload can exhaust the JSON parser's stack | Nesting stops at 64 levels | `stops_at_max_depth` |
-| The handshake reply is really Discord's | `Sec-WebSocket-Accept` must be the SHA-1 of our own key | `refuses_a_wrong_accept` |
-| A value from the gateway can't turn one REST call into another | Every id and token in a path must be one segment | `keeps_a_value_to_one_path_segment` |
-| A dead connection is noticed and resumed | A heartbeat due before the last one was acked ends the session | `beats_on_time_and_calls_an_unanswered_beat_a_zombie` |
-| A bad token is never retried | Close codes 4004 and 4010 to 4014 stop the bot | `follows_discords_close_codes` |
+- **It never pings anyone.** Not @everyone, not a role, not even the player it's talking to. The library can't build a message that does.
+- **It never loses at tic-tac-toe.** A test plays every possible game against it.
+- **Odd input can't crash it.** A payload nested 100,000 levels deep is refused, not followed.
+- **It won't mistake a stray reply for the gateway.** The handshake has to answer a random key the bot just picked.
+- **It notices a dead connection** and picks up right where it left off.
+- **A wrong token stops it** instead of retrying forever.
 
-## How it works
+None of these is *proved* yet. Each one is held by a test, or by the compiler, and each was checked by breaking it on purpose and watching it get caught. Turning them into real proofs, which is what Rattle is for, is the next step.
 
-```
-discord/        the library: gateway, REST, messages and buttons
-http/           HTTP/1.1 heads and bodies, chunked included
-json/           RFC 8259, numbers kept as their exact text
-websocket/      RFC 6455 for a client, with SHA-1 and base64 of its own
-tictactoe/      the rules, and the search that never loses
-examples/
-  connect/      the smallest bot: it prints every event
-  unbeatable/   /play, and the marks and avatar it uses
-```
+<details>
+<summary>The test behind each guarantee</summary>
 
-**The gateway is a few pure functions and a loop.** `react` says what a payload asks for, `heartbeat_due` when to beat, `next_step` what an ending leads to by Discord's close codes, and `backoff` how long to wait. The loop around them only reads and writes. A dropped connection resumes the session where it left off; one Discord won't resume identifies afresh.
+| Guarantee | Test |
+|---|---|
+| Never pings anyone | `pings_nobody_whatever_the_content_says`; a hand-built `MessageData` doesn't compile |
+| Never loses | `o_never_loses_any_game` |
+| Odd input can't crash it | `stops_at_max_depth` |
+| Won't mistake a stray reply | `refuses_a_wrong_accept` |
+| Notices a dead connection | `beats_on_time_and_calls_an_unanswered_beat_a_zombie` |
+| Stops on a wrong token | `follows_discords_close_codes` |
+| A gateway value can't redirect a REST call | `keeps_a_value_to_one_path_segment` |
 
-**The game lives in the buttons.** Each button's `custom_id` is `t:<player>:<board>:<cell>`, so Unbeatable keeps no state between clicks and a restart loses no game. Every click is checked again from the id alone: whose game, whose turn, which cell, and whether it is over.
+</details>
 
-**TLS is the one assumption.** Besides Rattle's own (its compiler, its model of x86 and Linux), every promise above rests on the TLS bridge, which lives outside the bot:
+## How it's built
 
-```sh
-socat UNIX-LISTEN:/var/lib/rattle/run/gateway.sock,fork,mode=600 OPENSSL:gateway.discord.gg:443,verify=1
-socat UNIX-LISTEN:/var/lib/rattle/run/api.sock,fork,mode=600     OPENSSL:discord.com:443,verify=1
-```
+**Most of it never touches the network.** The WebSocket, JSON and HTTP code only turn bytes into other bytes, so it's tested against the examples in the RFCs themselves, and it's the part a proof can reach.
+
+**The bot doesn't either.** Rattle has no TLS library, so encryption runs in a separate `socat` process, which also checks Discord's certificate, and the bot only talks to two local sockets. That bridge is the one piece the guarantees have to trust.
+
+**The game lives in the buttons.** Each button carries the whole board in its id, so the bot remembers nothing between clicks, and every click is checked from scratch.
 
 ## Run it
 
-You need Rattle's compiler (bootstrap it from [anthropics/rattle](https://github.com/anthropics/rattle), as its README says, so it sits at `build/rattle` in that checkout), Bazel 9.3.1 and `socat`.
+You'll need Rattle's compiler (built from [anthropics/rattle](https://github.com/anthropics/rattle)), Bazel 9.3.1 and `socat`.
 
-1. Point `MODULE.bazel`'s `local_path_override` at your Rattle checkout's `rattle/` folder.
-2. `bazel test //...` runs the 66 tests; `bazel build //examples/unbeatable` builds the bot.
-3. Create a Discord application with a bot (no privileged intents). Render `examples/unbeatable/marks/ttt_*.svg` to 128 px PNGs and upload them as the application's emojis, or the board falls back to unicode marks.
-4. Start both `socat` bridges.
-5. Run `bazel-bin/examples/unbeatable/unbeatable` with no network of its own, under a systemd unit with `PrivateNetwork=yes` and its token as a credential (`LoadCredential=token:/path/to/token`, read from `$CREDENTIALS_DIRECTORY/token`).
+1. Point `local_path_override` in `MODULE.bazel` at your Rattle checkout.
+2. Run the tests with `bazel test //...` and build the bot with `bazel build //examples/unbeatable`.
+3. Create a Discord bot. It needs no special intents. Optionally, render the marks in `examples/unbeatable/marks/` to PNG and upload them as its emojis.
+4. Start the TLS bridge:
 
-`/play` registers itself in every server the bot is in.
+   ```sh
+   socat UNIX-LISTEN:/var/lib/rattle/run/gateway.sock,fork,mode=600 OPENSSL:gateway.discord.gg:443,verify=1 &
+   socat UNIX-LISTEN:/var/lib/rattle/run/api.sock,fork,mode=600     OPENSSL:discord.com:443,verify=1 &
+   ```
 
-## Limits
+5. Run `bazel-bin/examples/unbeatable/unbeatable`, with the token in a file at `$CREDENTIALS_DIRECTORY/token` (systemd's `LoadCredential` does this for you).
 
-- **Nothing is proved yet.** See above.
-- **One shard**, which Discord allows up to 2,500 servers.
-- **Resumes go to `gateway.discord.gg`**, not the regional host Discord names, since the bot can't choose a host. Discord has accepted them there; if it refuses one, the bot identifies afresh.
-- **The socket paths are fixed** at `/var/lib/rattle/run/`.
-- **A handler runs inside the gateway loop**, so a slow one delays the next heartbeat.
+Then type `/play` in your server.
+
+## Good to know
+
+- One shard, so up to 2,500 servers.
+- Reconnects resume through `gateway.discord.gg`, since the bot can't pick another host. If Discord ever refuses, it starts a fresh session.
+- The socket paths are fixed at `/var/lib/rattle/run/`.
+- GitHub labels the code as Rust: Rattle files that use its Rust-like dialect end in `.rs`.
 
 ## License
 
-[Apache 2.0](LICENSE), as Rattle is. Built on [Rattle](https://github.com/anthropics/rattle) by Anthropic; not affiliated with or endorsed by Anthropic.
+[Apache 2.0](LICENSE), like Rattle. Not affiliated with or endorsed by Anthropic.
