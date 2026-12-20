@@ -77,6 +77,6 @@ Create a Discord application with a bot. Unbeatable needs no privileged intents.
 
 ## Credits
 
-Written by Lucas and Claude, over one night in December 2026. Built on [Rattle](https://github.com/anthropics/rattle) by Anthropic. This project is not affiliated with or endorsed by Anthropic.
+Built on [Rattle](https://github.com/anthropics/rattle) by Anthropic. This project is not affiliated with or endorsed by Anthropic.
 
 Licensed under the [Apache License 2.0](LICENSE), as Rattle is.
