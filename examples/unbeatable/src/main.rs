@@ -193,10 +193,10 @@ fn board_message(board: &Board, player: &str, marks: &Option<Marks>) -> discord:
     let state = outcome(board);
     let over = state != Outcome::Playing;
     let content = match state {
-        Outcome::Playing => format!("**Unbeatable** · <@{}> plays ✕ · your move", player),
-        Outcome::OWins => format!("**Unbeatable** · ◯ wins. <@{}>, it never loses.", player),
-        Outcome::Draw => format!("**Unbeatable** · Draw, <@{}>. That's the best anyone gets.", player),
-        Outcome::XWins => "**Unbeatable** · You won?! That should be impossible. Please open an issue.".to_string(),
+        Outcome::Playing => format!("<@{}> plays ✕ · your move", player),
+        Outcome::OWins => format!("◯ wins. <@{}>, it never loses.", player),
+        Outcome::Draw => format!("Draw, <@{}>. That's the best anyone gets.", player),
+        Outcome::XWins => "You won?! That should be impossible. Please open an issue.".to_string(),
     };
     let code = encode(board);
     let mut rows = Vec::new();
