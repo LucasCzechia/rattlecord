@@ -1,10 +1,16 @@
-//! One gateway session: the WebSocket handshake through the bridge's `gateway` socket, HELLO,
-//! IDENTIFY, heartbeats on Discord's interval, and each dispatch handed to a `Handler`.
+//! The gateway: the WebSocket handshake through the bridge's `gateway` socket, HELLO, IDENTIFY or
+//! RESUME, heartbeats on Discord's interval, each dispatch handed to a `Handler`, and a new
+//! connection whenever one ends in a way Discord lets us come back from.
 //!
-//! What a payload means is decided by `react` and when to beat by `heartbeat_due`, both pure, so
-//! they are tested with no socket; `run` only reads, writes and calls them. `run` returns why the
-//! session ended, and resuming is the caller's to do. A `Handler` runs inside the loop, so a slow
-//! one delays the next heartbeat by as long as it takes.
+//! Every decision is a pure function, tested with no socket: `react` reads a payload,
+//! `heartbeat_due` says when to beat, `remember` keeps what a resume needs, `next_step` says what
+//! an ending leads to and `backoff` how long to wait. `run` only does the IO around them.
+//!
+//! A resume goes through the bridge's one address, gateway.discord.gg, and not the regional
+//! `resume_gateway_url` Discord names, since the bot has no network to choose a host with. When
+//! Discord refuses it there, op 9 arrives and the next connection identifies afresh.
+//!
+//! A `Handler` runs inside the loop, so a slow one delays the next heartbeat by as long as it takes.
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -22,6 +28,9 @@ const HOST: &str = "gateway.discord.gg";
 const PATH: &str = "/?v=10&encoding=json";
 // READY for a bot in many servers runs to megabytes; this only bounds a broken server.
 const MAX_MESSAGE: usize = 16 << 20;
+// Past this many connections in a row that never reach READY or RESUMED, something outside the bot
+// is broken (the bridge, the network, Discord), and retrying forever would only hide it.
+const MAX_FAILED_CONNECTS: u32 = 10;
 
 pub trait Handler {
     fn event(&mut self, name: &str, data: &Json);
@@ -37,9 +46,16 @@ pub enum Ended {
     Failed(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Step {
+    Stop,
+    Resume,
+    Identify,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Action {
-    Identify,
+    Hello,
     Beat,
     Dispatch(String, Json),
     Nothing,
@@ -51,6 +67,13 @@ enum Received {
     Closed,
 }
 
+/// What a resume sends back: the session READY named, and the last sequence seen on it.
+#[derive(Debug, Clone, PartialEq)]
+struct Resume {
+    session_id: String,
+    sequence: Option<u64>,
+}
+
 struct Session {
     interval: Duration,
     next_beat: Option<Instant>,
@@ -59,8 +82,8 @@ struct Session {
 }
 
 impl Session {
-    fn new() -> Session {
-        Session { interval: Duration::from_secs(41), next_beat: None, sequence: None, acked: true }
+    fn new(sequence: Option<u64>) -> Session {
+        Session { interval: Duration::from_secs(41), next_beat: None, sequence, acked: true }
     }
 }
 
@@ -82,7 +105,7 @@ fn react(session: &mut Session, payload: &Json, now: Instant, jitter: u8) -> Res
             };
             session.interval = interval;
             session.next_beat = Some(now + interval.mul_f64(jitter as f64 / 255.0));
-            Ok(Action::Identify)
+            Ok(Action::Hello)
         }
         Some(11) => {
             session.acked = true;
@@ -122,6 +145,47 @@ fn heartbeat_due(session: &mut Session, now: Instant) -> Result<bool, Ended> {
     session.acked = false;
     session.next_beat = Some(at + session.interval);
     Ok(true)
+}
+
+/// Keeps what the next resume needs: READY's session id, and every sequence number after it.
+fn remember(resume: &mut Option<Resume>, name: &str, data: &Json, sequence: Option<u64>) {
+    if name == "READY" {
+        *resume = match data.get("session_id").and_then(Json::as_str) {
+            Some(id) => Some(Resume { session_id: id.to_string(), sequence }),
+            None => None,
+        };
+        return;
+    }
+    if let Some(kept) = resume {
+        if sequence.is_some() {
+            kept.sequence = sequence;
+        }
+    }
+}
+
+/// What an ending leads to, by Discord's close codes. A resume with no session to resume becomes
+/// an identify in `run`.
+fn next_step(ended: &Ended) -> Step {
+    match ended {
+        Ended::Deadline => Step::Stop,
+        Ended::InvalidSession { resumable: true } => Step::Resume,
+        Ended::InvalidSession { resumable: false } => Step::Identify,
+        Ended::Closed(Some(close)) => match close.code {
+            4004 | 4010 | 4011 | 4012 | 4013 | 4014 => Step::Stop,
+            4007 | 4009 | 1000 | 1001 => Step::Identify,
+            _ => Step::Resume,
+        },
+        Ended::Closed(None) | Ended::Reconnect | Ended::Zombie | Ended::Failed(_) => Step::Resume,
+    }
+}
+
+/// One second after a connection that got going, doubling with each one in a row that did not,
+/// up to a minute.
+fn backoff(failures: u32) -> Duration {
+    if failures >= 6 {
+        return Duration::from_secs(60);
+    }
+    Duration::from_secs(1u64 << failures)
 }
 
 struct Connection {
@@ -171,38 +235,101 @@ fn op(code: u64, data: Json) -> Json {
     Json::Object(vec![("op".to_string(), Json::Number(code.to_string())), ("d".to_string(), data)])
 }
 
-fn beat(connection: &mut Connection, session: &Session) -> Result<(), Ended> {
-    let sequence = match session.sequence {
-        Some(value) => Json::Number(value.to_string()),
-        None => Json::Null,
-    };
-    connection.send(&op(1, sequence))
+fn text(value: &str) -> Json {
+    Json::String(value.to_string())
 }
 
-fn identify(connection: &mut Connection, token: &str, intents: u64) -> Result<(), Ended> {
-    let text = |value: &str| Json::String(value.to_string());
+fn sequence_json(sequence: Option<u64>) -> Json {
+    match sequence {
+        Some(value) => Json::Number(value.to_string()),
+        None => Json::Null,
+    }
+}
+
+fn identify_payload(token: &str, intents: u64) -> Json {
     let properties = Json::Object(vec![
         ("os".to_string(), text("linux")),
         ("browser".to_string(), text("rattlecord")),
         ("device".to_string(), text("rattlecord")),
     ]);
-    let data = Json::Object(vec![
-        ("token".to_string(), text(token)),
-        ("intents".to_string(), Json::Number(intents.to_string())),
-        ("properties".to_string(), properties),
-    ]);
-    connection.send(&op(2, data))
+    op(
+        2,
+        Json::Object(vec![
+            ("token".to_string(), text(token)),
+            ("intents".to_string(), Json::Number(intents.to_string())),
+            ("properties".to_string(), properties),
+        ]),
+    )
 }
 
-/// Runs until the session ends, or for `seconds` and then closes with 1000 (`Ended::Deadline`).
+fn resume_payload(token: &str, resume: &Resume) -> Json {
+    op(
+        6,
+        Json::Object(vec![
+            ("token".to_string(), text(token)),
+            ("session_id".to_string(), text(&resume.session_id)),
+            ("seq".to_string(), sequence_json(resume.sequence)),
+        ]),
+    )
+}
+
+/// Runs until `seconds` pass (then closes with 1000 and returns `Ended::Deadline`), or until an
+/// ending Discord does not let us come back from, which it returns.
 pub fn run<H: Handler>(token: &str, intents: u64, seconds: Option<u64>, handler: &mut H) -> Ended {
-    match session_loop(token, intents, seconds, handler) {
-        Ok(()) => Ended::Deadline,
-        Err(ended) => ended,
+    let deadline = match seconds {
+        Some(seconds) => Some(Instant::now() + Duration::from_secs(seconds)),
+        None => None,
+    };
+    let mut resume: Option<Resume> = None;
+    let mut failures: u32 = 0;
+    loop {
+        let mut ready = false;
+        let ended = match connection_loop(token, intents, deadline, &mut resume, &mut ready, handler) {
+            Ok(()) => Ended::Deadline,
+            Err(ended) => ended,
+        };
+        // A connection that got going resets the count, but still waits a second before the next:
+        // an identify spends one of Discord's daily session starts, so no ending may loop at once.
+        if ready {
+            failures = 0;
+        } else {
+            failures += 1;
+        }
+        let step = next_step(&ended);
+        if step == Step::Stop {
+            return ended;
+        }
+        if failures >= MAX_FAILED_CONNECTS {
+            eprintln!("gateway: {} connections in a row never got going; giving up", failures);
+            return ended;
+        }
+        let mut wait = backoff(failures);
+        if step == Step::Identify {
+            resume = None;
+            // Discord asks for a random wait of 1 to 5 seconds before identifying after op 9.
+            // A failed read leaves 0, which is Discord's shortest wait, still a valid one.
+            let mut byte = [0u8; 1];
+            if let Ok(mut random) = Random::open() {
+                if random.fill(&mut byte).is_err() {
+                    byte[0] = 0;
+                }
+            }
+            wait = wait.max(Duration::from_millis(1000 + (byte[0] as u64) * 4000 / 255));
+        }
+        let how = if resume.is_some() { "resume" } else { "identify" };
+        println!("gateway: ended ({:?}); will {} in {} ms", ended, how, wait.as_millis());
+        std::thread::sleep(wait);
     }
 }
 
-fn session_loop<H: Handler>(token: &str, intents: u64, seconds: Option<u64>, handler: &mut H) -> Result<(), Ended> {
+fn connection_loop<H: Handler>(
+    token: &str,
+    intents: u64,
+    deadline: Option<Instant>,
+    resume: &mut Option<Resume>,
+    ready: &mut bool,
+    handler: &mut H,
+) -> Result<(), Ended> {
     let mut random = match Random::open() {
         Ok(random) => random,
         Err(problem) => return Err(Ended::Failed(problem)),
@@ -242,11 +369,11 @@ fn session_loop<H: Handler>(token: &str, intents: u64, seconds: Option<u64>, han
     println!("gateway: connected, accept checked against our key");
 
     let mut assembler = Assembler::new(MAX_MESSAGE);
-    let deadline = match seconds {
-        Some(seconds) => Some(Instant::now() + Duration::from_secs(seconds)),
+    let first_sequence = match resume {
+        Some(kept) => kept.sequence,
         None => None,
     };
-    let mut session = Session::new();
+    let mut session = Session::new(first_sequence);
 
     loop {
         // Frames are read at an offset and the buffer is compacted once per read, so a burst of
@@ -261,7 +388,7 @@ fn session_loop<H: Handler>(token: &str, intents: u64, seconds: Option<u64>, han
                         Err(error) => return Err(Ended::Failed(format!("bad message: {:?}", error))),
                     };
                     if let Some(message) = message {
-                        handle(message, &mut connection, &mut session, token, intents, jitter, handler)?;
+                        handle(message, &mut connection, &mut session, resume, ready, token, intents, jitter, handler)?;
                     }
                 }
                 Ok(Decoded::NeedMore) => break,
@@ -280,7 +407,7 @@ fn session_loop<H: Handler>(token: &str, intents: u64, seconds: Option<u64>, han
             }
         }
         if heartbeat_due(&mut session, now)? {
-            beat(&mut connection, &session)?;
+            connection.send(&op(1, sequence_json(session.sequence)))?;
         }
 
         let mut wake = now + Duration::from_secs(60);
@@ -307,6 +434,8 @@ fn handle<H: Handler>(
     message: Message,
     connection: &mut Connection,
     session: &mut Session,
+    resume: &mut Option<Resume>,
+    ready: &mut bool,
     token: &str,
     intents: u64,
     jitter: u8,
@@ -321,12 +450,25 @@ fn handle<H: Handler>(
                 }
             };
             match react(session, &payload, Instant::now(), jitter)? {
-                Action::Identify => {
-                    println!("gateway: hello, heartbeat every {} ms", session.interval.as_millis());
-                    identify(connection, token, intents)?;
+                Action::Hello => match resume {
+                    Some(kept) => {
+                        println!("gateway: hello, resuming session at sequence {:?}", kept.sequence);
+                        connection.send(&resume_payload(token, kept))?;
+                    }
+                    None => {
+                        println!("gateway: hello, identifying");
+                        connection.send(&identify_payload(token, intents))?;
+                    }
+                },
+                Action::Beat => connection.send(&op(1, sequence_json(session.sequence)))?,
+                Action::Dispatch(name, data) => {
+                    remember(resume, &name, &data, session.sequence);
+                    if name == "READY" || name == "RESUMED" {
+                        *ready = true;
+                        println!("gateway: {}", name);
+                    }
+                    handler.event(&name, &data);
                 }
-                Action::Beat => beat(connection, session)?,
-                Action::Dispatch(name, data) => handler.event(&name, &data),
                 Action::Nothing => {}
             }
         }
@@ -348,29 +490,33 @@ mod tests {
         parse(text).unwrap()
     }
 
+    fn closed(code: u16) -> Ended {
+        Ended::Closed(Some(Close { code, reason: String::new() }))
+    }
+
     #[test]
-    fn hello_identifies_and_places_the_first_beat_by_jitter() {
+    fn hello_answers_and_places_the_first_beat_by_jitter() {
         let now = Instant::now();
         let hello = payload(r#"{"op":10,"d":{"heartbeat_interval":1000}}"#);
-        let mut early = Session::new();
-        assert_eq!(react(&mut early, &hello, now, 0), Ok(Action::Identify));
+        let mut early = Session::new(None);
+        assert_eq!(react(&mut early, &hello, now, 0), Ok(Action::Hello));
         assert_eq!(early.next_beat, Some(now));
-        let mut late = Session::new();
-        assert_eq!(react(&mut late, &hello, now, 255), Ok(Action::Identify));
+        let mut late = Session::new(None);
+        assert_eq!(react(&mut late, &hello, now, 255), Ok(Action::Hello));
         assert_eq!(late.next_beat, Some(now + Duration::from_millis(1000)));
         assert_eq!(late.interval, Duration::from_millis(1000));
     }
 
     #[test]
     fn refuses_a_hello_with_no_interval() {
-        let mut session = Session::new();
+        let mut session = Session::new(None);
         let ended = react(&mut session, &payload(r#"{"op":10,"d":{}}"#), Instant::now(), 0);
         assert!(matches!(ended, Err(Ended::Failed(_))));
     }
 
     #[test]
     fn hands_a_dispatch_on_and_keeps_its_sequence() {
-        let mut session = Session::new();
+        let mut session = Session::new(None);
         let action = react(&mut session, &payload(r#"{"op":0,"s":42,"t":"GUILD_CREATE","d":{"id":"1"}}"#), Instant::now(), 0);
         assert_eq!(action, Ok(Action::Dispatch("GUILD_CREATE".to_string(), payload(r#"{"id":"1"}"#))));
         assert_eq!(session.sequence, Some(42));
@@ -380,7 +526,7 @@ mod tests {
 
     #[test]
     fn names_why_discord_ended_the_session() {
-        let mut session = Session::new();
+        let mut session = Session::new(None);
         let now = Instant::now();
         assert_eq!(react(&mut session, &payload(r#"{"op":7,"d":null}"#), now, 0), Err(Ended::Reconnect));
         assert_eq!(react(&mut session, &payload(r#"{"op":9,"d":true}"#), now, 0), Err(Ended::InvalidSession { resumable: true }));
@@ -391,7 +537,7 @@ mod tests {
     #[test]
     fn beats_on_time_and_calls_an_unanswered_beat_a_zombie() {
         let start = Instant::now();
-        let mut session = Session::new();
+        let mut session = Session::new(None);
         assert_eq!(heartbeat_due(&mut session, start), Ok(false));
         react(&mut session, &payload(r#"{"op":10,"d":{"heartbeat_interval":1000}}"#), start, 0).unwrap();
 
@@ -403,5 +549,51 @@ mod tests {
         react(&mut session, &payload(r#"{"op":11}"#), start, 0).unwrap();
         assert_eq!(heartbeat_due(&mut session, start + Duration::from_millis(1000)), Ok(true));
         assert_eq!(heartbeat_due(&mut session, start + Duration::from_millis(2000)), Err(Ended::Zombie));
+    }
+
+    #[test]
+    fn keeps_what_a_resume_needs() {
+        let mut resume = None;
+        remember(&mut resume, "GUILD_CREATE", &Json::Null, Some(3));
+        assert_eq!(resume, None);
+        remember(&mut resume, "READY", &payload(r#"{"session_id":"abc"}"#), Some(1));
+        assert_eq!(resume, Some(Resume { session_id: "abc".to_string(), sequence: Some(1) }));
+        remember(&mut resume, "GUILD_CREATE", &Json::Null, Some(7));
+        assert_eq!(resume.as_ref().and_then(|kept| kept.sequence), Some(7));
+        remember(&mut resume, "READY", &payload(r#"{"session_id":"next"}"#), Some(1));
+        assert_eq!(resume, Some(Resume { session_id: "next".to_string(), sequence: Some(1) }));
+    }
+
+    #[test]
+    fn writes_a_resume_discord_reads() {
+        let resume = Resume { session_id: "abc".to_string(), sequence: Some(9) };
+        assert_eq!(resume_payload("t", &resume).to_text(), r#"{"op":6,"d":{"token":"t","session_id":"abc","seq":9}}"#);
+    }
+
+    #[test]
+    fn follows_discords_close_codes() {
+        assert_eq!(next_step(&Ended::Deadline), Step::Stop);
+        for fatal in [4004u16, 4010, 4011, 4012, 4013, 4014] {
+            assert_eq!(next_step(&closed(fatal)), Step::Stop, "code {}", fatal);
+        }
+        for fresh in [4007u16, 4009, 1000, 1001] {
+            assert_eq!(next_step(&closed(fresh)), Step::Identify, "code {}", fresh);
+        }
+        for again in [4000u16, 4001, 4002, 4003, 4005, 4008, 1006] {
+            assert_eq!(next_step(&closed(again)), Step::Resume, "code {}", again);
+        }
+        assert_eq!(next_step(&Ended::InvalidSession { resumable: false }), Step::Identify);
+        assert_eq!(next_step(&Ended::InvalidSession { resumable: true }), Step::Resume);
+        assert_eq!(next_step(&Ended::Reconnect), Step::Resume);
+        assert_eq!(next_step(&Ended::Zombie), Step::Resume);
+        assert_eq!(next_step(&Ended::Closed(None)), Step::Resume);
+        assert_eq!(next_step(&Ended::Failed("x".to_string())), Step::Resume);
+    }
+
+    #[test]
+    fn backs_off_by_doubling_up_to_a_minute() {
+        let waits: Vec<u64> = (0..9).map(|failures| backoff(failures).as_secs()).collect();
+        assert_eq!(waits, vec![1, 2, 4, 8, 16, 32, 60, 60, 60]);
+        assert_eq!(backoff(u32::MAX), Duration::from_secs(60));
     }
 }
