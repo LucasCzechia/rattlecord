@@ -10,7 +10,7 @@ A Discord bot library written in [Rattle](https://github.com/anthropics/rattle),
 </table>
 
 > [!WARNING]
-> An experiment, not for production. Rattle itself is an unaudited research preview.
+> **An experiment, not for production.** Rattle is a research preview: its own README says it is unaudited, has known holes, isn't maintained and shouldn't be used in production. rattlecord inherits all of that, and none of its guarantees is a proof yet. Read it, fork it and learn from it, but don't run anything you care about on it.
 
 ## What's inside
 
